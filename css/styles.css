@@ -238,6 +238,25 @@ body {
   color: var(--gold);
 }
 
+/* Подсказка за рекламу (Пикабу Игры): бейдж, чтобы игрок видел, что награда
+   выдаётся за просмотр рекламы, а не просто так. */
+.btn-ad { position: relative; }
+
+.btn-ad::after {
+  content: 'AD';
+  position: absolute;
+  top: -7px;
+  right: -7px;
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: linear-gradient(135deg, hsla(var(--hue-gold), 90%, 62%, 1), hsla(var(--hue-magenta), 85%, 62%, 1));
+  color: #1b1026;
+  font: 700 9px/1.35 var(--font);
+  letter-spacing: .06em;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, .45);
+  pointer-events: none;
+}
+
 .btn-danger:hover { border-color: var(--danger); color: var(--danger); }
 
 .btn-danger-solid {

@@ -7,6 +7,16 @@
   <title>Алхимия — смешивай элементы</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚗️</text></svg>">
   <link rel="stylesheet" href="css/styles.css">
+
+  <!-- Пикабу Игры: SDK платформы подключается в корневом HTML (требование платформы).
+       Вне платформы скрипт просто загружается: PkbSDK.init() ждёт сообщения от
+       родительского окна, поэтому обычный сайт продолжает работать как раньше. -->
+  <script>
+    window.__pkbSdkReady = new Promise((resolve) => { window.__pkbSdkResolved = resolve; });
+  </script>
+  <script async src="https://games.pikabu.ru/sdk/sdk.js"
+          onload="window.__pkbSdkResolved?.(true)"
+          onerror="window.__pkbSdkResolved?.(false)"></script>
 </head>
 <body>
   <div class="bg-aurora" aria-hidden="true"></div>

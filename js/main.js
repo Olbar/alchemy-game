@@ -13,8 +13,20 @@ async function boot() {
   const book = await loadRecipes();
   await initPlatform();
   setBackend(platform.backend ?? localBackend);
+  // Пикабу: preloader показывается на загрузке и обязан завершиться до gameStarted(),
+  // поэтому запускаем его параллельно с чтением прогресса, а ждём в конце boot().
+  const preloaderAd = platform.adsSupported.preloader
+    ? platform.showPreloaderAd()
+    : Promise.resolve({ shown: false });
   const state = await load();
   const sound = new Sound(state.settings.sound);
+  const bootAt = Date.now();
+
+  // Показ рекламы глушит игру (требование модерации); после — возвращаем звук.
+  platform.setAdHooks({
+    pause: () => sound.suspend(),
+    resume: () => sound.resumeCtx()
+  });
 
   // Базовые элементы всегда открыты.
   const discovered = new Set(state.discovered.filter((id) => book.elements.has(id)));
@@ -529,9 +541,17 @@ async function boot() {
 
   searchEl.addEventListener('input', renderPalette);
 
-  /* ---------- подсказка с кулдауном ---------- */
+  /* ---------- подсказка: на Пикабу — за просмотр рекламы ---------- */
   const btnHint = $('btnHint');
   const hintLabel = btnHint.querySelector('.btn-label');
+  const adHintMode = platform.hasRewarded;
+  let hintBusy = false;
+
+  if (adHintMode) {
+    // Игрок должен понимать, что получит и почему игра остановится.
+    btnHint.classList.add('btn-ad');
+    btnHint.title = t('hintAdTip');
+  }
 
   function refreshHintButton() {
     const left = Math.ceil((state.hintAt + HINT_COOLDOWN_MS - Date.now()) / 1000);
@@ -540,14 +560,13 @@ async function boot() {
       if (hintLabel) hintLabel.textContent = t('hintWait', { s: left });
       btnHint.title = t('hintWait', { s: left });
     } else {
-      btnHint.disabled = false;
+      btnHint.disabled = hintBusy;
       if (hintLabel) hintLabel.textContent = t('hint');
-      btnHint.title = t('hint');
+      btnHint.title = adHintMode ? t('hintAdTip') : t('hint');
     }
   }
 
-  btnHint.addEventListener('click', () => {
-    if (Date.now() - state.hintAt < HINT_COOLDOWN_MS) return;
+  function grantHint() {
     const r = book.hint(discovered);
     if (!r) {
       toast(t('hintNone'), 'hint', 4500);
@@ -555,12 +574,60 @@ async function boot() {
     }
     state.hintAt = Date.now();
     persist();
-    refreshHintButton();
     const lang = getLang();
     toast(`${t('hintTry')}: ${getMeta(r.a).icon} ${getName(r.a, lang)} + ${getMeta(r.b).icon} ${getName(r.b, lang)}`, 'hint', 6000);
+  }
+
+  btnHint.addEventListener('click', async () => {
+    if (hintBusy) return;
+    if (Date.now() - state.hintAt < HINT_COOLDOWN_MS) return;
+    if (!adHintMode) {
+      grantHint();
+      refreshHintButton();
+      return;
+    }
+    hintBusy = true;
+    btnHint.disabled = true;
+    try {
+      const res = await platform.showRewardedAd();
+      if (res.shown && !res.reward) {
+        // Награду не выдаём: реклама закрыта раньше таймера или включён блокировщик.
+        toast(t('adNotFinished'), 'hint', 5000);
+        return;
+      }
+      if (!res.shown) {
+        // Реклама недоступна (блокировщик, лимит, занятый интерфейс). Игра обязана
+        // оставаться играбельной — выдаём подсказку обычным способом.
+        console.info('[alchemy] rewarded недоступна, подсказка без рекламы:', res.reason);
+        toast(t('adUnavailable'), 'hint', 3500);
+      }
+      grantHint();
+    } catch (err) {
+      console.warn('[alchemy] Ошибка показа рекламы:', err);
+      grantHint();
+    } finally {
+      hintBusy = false;
+      refreshHintButton();
+    }
   });
 
   setInterval(refreshHintButton, 1000);
+
+  /* ---------- fullscreen в естественных паузах ---------- */
+  // Не чаще раза в 5 минут и не в первую минуту сессии: платформа запрещает
+  // показ «в первые секунды» и «при каждом открытии меню».
+  const FULLSCREEN_GAP_MS = 5 * 60_000;
+  let lastFullscreenAt = 0;
+
+  function maybeFullscreenAd() {
+    if (!platform.adsSupported.fullscreen) return;
+    if (Date.now() - bootAt < 60_000) return;
+    if (Date.now() - lastFullscreenAt < FULLSCREEN_GAP_MS) return;
+    lastFullscreenAt = Date.now();
+    platform.showFullscreenAd().then((res) => {
+      if (!res.shown) console.info('[alchemy] fullscreen не показан:', res.reason);
+    });
+  }
 
   /* ---------- шаринг прогресса ---------- */
   // Копирование в буфер: Clipboard API требует защищённого контекста и фокуса,
@@ -827,7 +894,7 @@ async function boot() {
     bookModal.hidden = false;
     bookSearchEl.focus();
   });
-  $('btnBookClose').addEventListener('click', () => { bookModal.hidden = true; });
+  $('btnBookClose').addEventListener('click', () => { bookModal.hidden = true; maybeFullscreenAd(); });
   bookSearchEl.addEventListener('input', renderBook);
 
   /* ---------- панель достижений ---------- */
@@ -863,7 +930,7 @@ async function boot() {
     renderAch();
     achModal.hidden = false;
   });
-  $('btnAchClose').addEventListener('click', () => { achModal.hidden = true; });
+  $('btnAchClose').addEventListener('click', () => { achModal.hidden = true; maybeFullscreenAd(); });
 
   for (const scrim of [resetModal, bookModal, achModal, gestureModal]) {
     scrim.addEventListener('click', (e) => {
@@ -910,6 +977,7 @@ async function boot() {
     persist();
     saveNow(state);
     toast(t('resetDone'), '', 3500);
+    maybeFullscreenAd();
   });
 
   $('btnClear').addEventListener('click', () => {
@@ -960,6 +1028,8 @@ async function boot() {
   spawnMotes();
 
   // Раскладка поля после первого кадра; в фоновой вкладке rAF стоит — подстраховка таймером.
+  let resolveLaidOut;
+  const laidOut = new Promise((resolve) => { resolveLaidOut = resolve; });
   function layoutField() {
     if (fieldLaidOut) return;
     fieldLaidOut = true;
@@ -972,6 +1042,7 @@ async function boot() {
     if (!state.welcomed) welcomeModal.hidden = false;
     else maybeShowGestures();
     persist();
+    resolveLaidOut?.();
   }
   requestAnimationFrame(layoutField);
   setTimeout(layoutField, 300);
@@ -983,13 +1054,20 @@ async function boot() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       persistNow();
+      sound.suspend();          // звук не должен звучать в фоновой вкладке
       platform.gameplayStop();
     } else {
+      sound.resumeCtx();
       platform.gameplayStart();
     }
   });
 
-  platform.signalReady(); // SDK Яндекса: игра загрузилась и готова к взаимодействию
+  // gameStarted() сообщает платформе, что игра готова: сначала первый экран,
+  // затем preloader-реклама (её разрешено показывать только до этой команды).
+  await Promise.race([laidOut, new Promise((r) => setTimeout(r, 3000))]);
+  await preloaderAd;
+
+  platform.signalReady(); // SDK платформы: игра загрузилась и готова к взаимодействию
 }
 
 boot().catch((err) => {

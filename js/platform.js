@@ -2,9 +2,11 @@
 // на хостинге Яндекс Игр подгружается /sdk.js — SDK обязателен для модерации:
 // LoadingAPI.ready(), прогресс игрока через player.setData/getData,
 // язык из ysdk.environment.i18n. Локальная проверка ветки: ?mockysdk=1.
-// Пикабу Игры: игра остаётся на нашем хостинге, SDK подгружается с games.pikabu.ru,
-// облачные сохранения через sdk.storage, готовность — sdk.gameStarted().
-// Проверка ветки: ?mockpksdk=1.
+// Пикабу Игры: игра остаётся на нашем хостинге, SDK подгружается с games.pikabu.ru
+// (тег в index.html), облачные сохранения через sdk.storage, готовность —
+// sdk.gameStarted(), реклама — sdk.ads (preloader / fullscreen / rewarded).
+// Подсказка на Пикабу выдаётся за rewarded-рекламу, см. main.js.
+// Проверка ветки: ?mockpksdk=1 (и ?adskip=1 — имитация недосмотренной рекламы).
 // VK Мини Игры: игра остаётся на нашем хостинге, VK Bridge вендорится локально
 // (js/vendor/vk-bridge.min.js), сохранения через VKWebAppStorage с шардированием
 // (см. vkBackend), язык из vk_language. Проверка ветки: ?mockvk=1.
@@ -61,6 +63,29 @@ function loadScript(src) {
   });
 }
 
+// Пикабу встраивает игру в iframe. Кросс-доменный доступ к window.top бросает
+// исключение — это тоже верный признак фрейма. Прямые визиты по ссылке не в iframe.
+function isEmbedded() {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+// Скрипт SDK Пикабу подключён в index.html (требование платформы), но мог ещё
+// не догрузиться — ждём его, а если тега нет (старый кэш страницы), грузим сами.
+async function ensurePkbSdk() {
+  if (!window.PkbSDK?.init && window.__pkbSdkReady) {
+    try { await withTimeout(window.__pkbSdkReady, 4000); } catch { /* не дождались — пробуем сами */ }
+  }
+  if (!window.PkbSDK?.init) {
+    await withTimeout(loadScript('https://games.pikabu.ru/sdk/sdk.js'), 5000);
+  }
+  if (!window.PkbSDK?.init) throw new Error('PkbSDK не загрузился');
+  return window.PkbSDK;
+}
+
 // Минимальный мок SDK с тем же контрактом; данные — в отдельном localStorage-ключе.
 function makeMockSdk() {
   const PKEY = 'alchemy.mockysdk.player';
@@ -80,13 +105,30 @@ function makeMockSdk() {
   };
 }
 
-// Мок SDK Пикабу: та же форма sdk.storage (get/set/remove/getAll/replaceAll/clear/flush).
+// Мок SDK Пикабу: та же форма sdk.storage (get/set/remove/getAll/replaceAll/clear/flush)
+// и sdk.ads (isSupported/canShow/show). ?adskip=1 — имитация закрытой раньше времени
+// rewarded-рекламы (reward: false), чтобы проверить, что награда не выдаётся.
 function makeMockPkbSdk() {
   const SKEY = 'alchemy.mockpksdk.storage';
   const read = () => { try { return JSON.parse(localStorage.getItem(SKEY) || '{}'); } catch { return {}; } };
   const write = (obj) => { try { localStorage.setItem(SKEY, JSON.stringify(obj)); } catch { /* ок */ } };
+  const skipRewarded = new URLSearchParams(location.search).has('adskip');
+  const makeAd = (withReward) => ({
+    isSupported: true,
+    canShow: async () => true,
+    show: async () => {
+      console.info('[alchemy] mock: показ рекламы');
+      await new Promise((r) => setTimeout(r, 400));
+      return withReward && !skipRewarded ? { rendered: true, reward: true } : { rendered: true, reward: false };
+    }
+  });
   console.info('[alchemy] mock PkbSDK');
   return {
+    ads: {
+      preloader: makeAd(false),
+      fullscreen: makeAd(false),
+      rewarded: makeAd(true)
+    },
     player: { id: 'mock', name: 'Tester', avatar: '', isAuthorized: false },
     auth: { openAuthDialog: async () => {} },
     storage: {
@@ -135,6 +177,10 @@ function makeMockVKBridge() {
   };
 }
 
+// Предел ожидания показа рекламы: если платформа не ответила, игра не должна
+// остаться на паузе (требование «не оставлять игру на паузе, если реклама не открылась»).
+const AD_SHOW_TIMEOUT_MS = 30_000;
+
 export const platform = {
   name: 'web',
   shareAllowed: true,   // на Яндексе и Пикабу кнопку скрываем: внешние ссылки запрещены модерацией
@@ -142,13 +188,71 @@ export const platform = {
   ysdk: null,
   pk: null,
   backend: null,
+  // Что из рекламных форматов доступно в текущем окружении (см. SDK Пикабу).
+  adsSupported: { preloader: false, fullscreen: false, rewarded: false },
+  hasRewarded: false,
+  _adHooks: null,
+
+  // Игра отдаёт сюда паузу/возобновление звука: реклама не должна идти поверх музыки.
+  setAdHooks(hooks) {
+    this._adHooks = hooks && typeof hooks.pause === 'function' ? hooks : null;
+  },
+
+  _adApi(type) {
+    return this.pk?.ads?.[type] ?? null;
+  },
+
+  // Проверка «доступно ли прямо сейчас»: isSupported статичен, canShow() — динамичен,
+  // его нужно спрашивать перед каждым показом.
+  async _adReady(type) {
+    const api = this._adApi(type);
+    if (!api || !api.isSupported) return { api: null, reason: 'NOT_SUPPORTED' };
+    let can = false;
+    try {
+      can = await withTimeout(Promise.resolve(api.canShow()), 5000);
+    } catch (err) {
+      console.warn('[alchemy] canShow() не ответил:', err?.message || err);
+      return { api: null, reason: 'TIMEOUT' };
+    }
+    if (!can) return { api: null, reason: 'COOLDOWN_ACTIVE' };
+    return { api, reason: null };
+  },
+
+  async _showAd(type) {
+    const { api, reason } = await this._adReady(type);
+    if (!api) return { shown: false, reward: false, reason };
+    try { this._adHooks?.pause?.(); } catch { /* пауза необязательна */ }
+    let result;
+    try {
+      result = await withTimeout(Promise.resolve(api.show()), AD_SHOW_TIMEOUT_MS);
+    } catch (err) {
+      console.warn(`[alchemy] Реклама ${type} не показана:`, err?.message || err);
+      return { shown: false, reward: false, reason: 'UNKNOWN' };
+    } finally {
+      try { this._adHooks?.resume?.(); } catch { /* ок */ }
+    }
+    if (!result || result.rendered !== true) {
+      console.info(`[alchemy] Реклама ${type} не отрисована:`, result?.reason || 'UNKNOWN');
+      return { shown: false, reward: false, reason: result?.reason || 'UNKNOWN' };
+    }
+    return { shown: true, reward: result.reward === true, reason: null };
+  },
+
+  showPreloaderAd() { return this._showAd('preloader'); },
+  showFullscreenAd() { return this._showAd('fullscreen'); },
+  showRewardedAd() { return this._showAd('rewarded'); },
 
   signalReady() {
     try {
       this.ysdk?.features?.LoadingAPI?.ready();
-      if (this.name === 'pikabu') this.pk?.gameStarted?.();
+      if (this.name === 'pikabu') {
+        console.info('[alchemy] gameStarted() для Пикабу');
+        this.pk?.gameStarted?.();
+      }
       this.ysdk?.features?.GameplayAPI?.start();
-    } catch { /* фичи необязательны */ }
+    } catch (err) {
+      console.warn('[alchemy] Не удалось сообщить платформе о готовности:', err);
+    }
   },
 
   gameplayStop() {
@@ -376,10 +480,17 @@ export async function initPlatform() {
   const mockYandex = params.has('mockysdk');
   const mockPikabu = params.has('mockpksdk');
   const mockVK = params.has('mockvk');
-  if (!mockYandex && !mockPikabu && !mockVK && !isYandexHost() && !looksLikePikabu() && !looksLikeVK()) return platform;
+  const wantYandex = mockYandex || isYandexHost();
+  const wantVK = mockVK || (!wantYandex && looksLikeVK());
+  // Пикабу всегда открывает игру во фрейме, а SDK сам находит родителя через
+  // postMessage-хендшейк. Поэтому «мы внутри фрейма» — уже достаточный повод
+  // попробовать инициализацию; если родитель не ответил, остаёмся веб-версией.
+  const wantPikabu = mockPikabu
+    || (!wantYandex && !wantVK && (looksLikePikabu() || isEmbedded()));
+  if (!wantYandex && !wantVK && !wantPikabu) return platform;
 
   try {
-    if (mockYandex || isYandexHost()) {
+    if (wantYandex) {
       if (mockYandex) {
         window.YaGames ??= { init: async () => makeMockSdk() };
       } else {
@@ -391,17 +502,28 @@ export async function initPlatform() {
       platform.lang = ysdk?.environment?.i18n?.lang === 'ru' ? 'ru' : 'en';
       platform.shareAllowed = false;
       platform.backend = yandexBackend(ysdk);
-    } else if (mockPikabu || looksLikePikabu()) {
+    } else if (wantPikabu) {
+      let sdk;
       if (mockPikabu) {
-        window.PkbSDK ??= { init: async () => makeMockPkbSdk() };
+        // Реальный SDK из index.html уже мог занять window.PkbSDK, поэтому
+        // мок берём напрямую, а не через подмену глобала.
+        sdk = await withTimeout(makeMockPkbSdk(), 5000);
       } else {
-        await withTimeout(loadScript('https://games.pikabu.ru/sdk/sdk.js'), 5000);
+        const pkb = await ensurePkbSdk();
+        sdk = await withTimeout(pkb.init(), 6000);
       }
-      const sdk = await withTimeout(window.PkbSDK.init(), 5000);
       platform.name = 'pikabu';
       platform.pk = sdk;
       platform.shareAllowed = false;
       platform.backend = pikabuBackend(sdk);
+      const supported = (type) => !!sdk?.ads?.[type]?.isSupported;
+      platform.adsSupported = {
+        preloader: supported('preloader'),
+        fullscreen: supported('fullscreen'),
+        rewarded: supported('rewarded')
+      };
+      platform.hasRewarded = platform.adsSupported.rewarded;
+      console.info('[alchemy] PkbSDK подключён. Форматы рекламы:', platform.adsSupported);
     } else {
       if (mockVK) {
         window.vkBridge ??= makeMockVKBridge();

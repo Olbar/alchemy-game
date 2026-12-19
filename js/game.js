@@ -19,6 +19,18 @@ export class Sound {
     this.ctx = null;
   }
 
+  // Пауза звука на время рекламы и при уходе во вкладку: контекст засыпает,
+  // короткие тоны перестают звучать, состояние настроек не меняется.
+  suspend() {
+    try { this.ctx?.suspend(); } catch { /* ок */ }
+  }
+
+  resumeCtx() {
+    try {
+      if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+    } catch { /* ок */ }
+  }
+
   ensureCtx() {
     if (!this.enabled) return null;
     try {
