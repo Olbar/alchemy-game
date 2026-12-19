@@ -181,4 +181,4 @@ python -m zipfile -c dist/alchemy-yandex.zip index.html css js data
 | Поделиться прогрессом | кнопка 📤 | кнопка 📤 |
 | Сброс прогресса | 🗑️ с подтверждением | 🗑️ с подтверждением |
 
-Поддерживаются Chrome, Firefox, Safari и мобильные браузеры (нужны ES2022-модули, Pointer Events, `localStorage`).
+Поддерживаются Chrome, Firefox, Safari и мобильные браузеры (нужны ES2022-модули, Pointer Events, `localStorage`). 
